@@ -234,6 +234,7 @@ export function renderGame(rc: RenderContext): void {
   // 3. Far World Landmarks (Floating Sky Islands / Pyramids / Alpine Peaks)
   if (worldId === 'forest' || worldId === 'snow') {
     for (const island of rc.islands) {
+      if (island.x + island.width < -60 || island.x - island.width > worldW + 60) continue;
       drawSkyIsland(ctx, island, time, worldId === 'snow' ? 1 : snowyW);
     }
   } else if (worldId === 'desert') {
@@ -248,6 +249,7 @@ export function renderGame(rc: RenderContext): void {
     if (i >= rc.clouds.length - 2 && extraCloudCount === 0 && sunnyW > 0.85) {
       continue;
     }
+    if (cloud.x < -140 || cloud.x > worldW + 140) continue;
     drawCloud(ctx, cloud, cloudGrayMix, 1 + (cloudyW + rainyW) * 0.16, worldId === 'night');
   }
 
@@ -293,6 +295,7 @@ export function renderGame(rc: RenderContext): void {
   // 6. Ambient Butterflies or Night Fireflies
   if (worldId === 'night') {
     for (const b of rc.butterflies) {
+      if (b.x < -30 || b.x > worldW + 30) continue;
       drawFirefly(ctx, b, time);
     }
   } else if (worldId !== 'snow') {
@@ -301,6 +304,7 @@ export function renderGame(rc: RenderContext): void {
       ctx.save();
       ctx.globalAlpha = butterflyAlpha;
       for (const b of rc.butterflies) {
+        if (b.x < -30 || b.x > worldW + 30) continue;
         drawButterfly(ctx, b, time);
       }
       ctx.restore();
@@ -309,11 +313,11 @@ export function renderGame(rc: RenderContext): void {
 
   // 7. Background Rain / Snow layer
   if (rainyW > 0.03) {
-    drawRain(ctx, rc.rainDrops, rainyW * 0.72);
+    drawRain(ctx, rc.rainDrops, rainyW * 0.72, worldW);
   }
   const effectiveSnow = worldId === 'snow' ? Math.max(snowyW, 0.38) : snowyW;
   if (effectiveSnow > 0.03) {
-    drawSnow(ctx, rc.snowFlakes, time, effectiveSnow * 0.75, false);
+    drawSnow(ctx, rc.snowFlakes, time, effectiveSnow * 0.75, false, worldW);
   }
 
   // 8. Ground & World Track
@@ -321,21 +325,23 @@ export function renderGame(rc: RenderContext): void {
 
   // 9. Coins
   for (const coin of rc.coins) {
-    if (!coin.collected) {
+    if (!coin.collected && coin.x > -40 && coin.x < worldW + 40) {
       drawCoin(ctx, coin, time);
     }
   }
 
   // 10. Power-Up Orbs
   for (const orb of rc.powerUpOrbs) {
-    if (!orb.collected) {
+    if (!orb.collected && orb.x > -50 && orb.x < worldW + 50) {
       drawPowerUpOrb(ctx, orb, time);
     }
   }
 
   // 11. World-Themed Obstacles
   for (const obs of rc.obstacles) {
-    drawObstacle(ctx, obs, time, worldId);
+    if (obs.x + obs.width > -50 && obs.x < worldW + 50) {
+      drawObstacle(ctx, obs, time, worldId);
+    }
   }
 
   // 12. Player Shadow, Character & Active Power-Up Auras
@@ -345,12 +351,14 @@ export function renderGame(rc: RenderContext): void {
 
   // 13. Particles
   for (const p of rc.particles) {
-    drawParticle(ctx, p);
+    if (p.x > -60 && p.x < worldW + 60) {
+      drawParticle(ctx, p);
+    }
   }
 
   // 14. Foreground Soft Snowflakes
   if (effectiveSnow > 0.05) {
-    drawSnow(ctx, rc.snowFlakes, time, effectiveSnow * 0.45, true);
+    drawSnow(ctx, rc.snowFlakes, time, effectiveSnow * 0.45, true, worldW);
   }
 
   // 15. Floating Score / Weather Popups
@@ -535,18 +543,33 @@ function drawSnowPeaks(
   ctx.restore();
 }
 
-function drawRain(ctx: CanvasRenderingContext2D, drops: RainDrop[], alphaMult: number): void {
+function drawRain(ctx: CanvasRenderingContext2D, drops: RainDrop[], alphaMult: number, worldW: number): void {
   if (drops.length === 0 || alphaMult <= 0.01) return;
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineWidth = 1.6;
-  for (const d of drops) {
-    ctx.strokeStyle = `rgba(219, 234, 254, ${d.alpha * alphaMult})`;
-    ctx.beginPath();
+
+  // Batch into two opacity passes (2 draw calls instead of 95)
+  ctx.strokeStyle = `rgba(219, 234, 254, ${0.42 * alphaMult})`;
+  ctx.beginPath();
+  for (let i = 0; i < drops.length; i += 2) {
+    const d = drops[i];
+    if (d.x < -30 || d.x > worldW + 30) continue;
     ctx.moveTo(d.x, d.y);
     ctx.lineTo(d.x - d.len * 0.28, d.y + d.len);
-    ctx.stroke();
   }
+  ctx.stroke();
+
+  ctx.strokeStyle = `rgba(219, 234, 254, ${0.68 * alphaMult})`;
+  ctx.beginPath();
+  for (let i = 1; i < drops.length; i += 2) {
+    const d = drops[i];
+    if (d.x < -30 || d.x > worldW + 30) continue;
+    ctx.moveTo(d.x, d.y);
+    ctx.lineTo(d.x - d.len * 0.28, d.y + d.len);
+  }
+  ctx.stroke();
+
   ctx.restore();
 }
 
@@ -555,20 +578,24 @@ function drawSnow(
   flakes: SnowFlake[],
   time: number,
   alphaMult: number,
-  foregroundOnly: boolean
+  foregroundOnly: boolean,
+  worldW: number
 ): void {
   if (flakes.length === 0 || alphaMult <= 0.01) return;
   ctx.save();
+  ctx.fillStyle = `rgba(255, 255, 255, ${0.76 * alphaMult})`;
+  ctx.beginPath();
   for (let i = 0; i < flakes.length; i++) {
     const isFg = i % 4 === 0;
     if (foregroundOnly !== isFg) continue;
     const f = flakes[i];
-    const sway = Math.sin(time * f.swayFreq + f.phase) * f.swayAmp;
-    ctx.fillStyle = `rgba(255, 255, 255, ${f.alpha * alphaMult})`;
-    ctx.beginPath();
-    ctx.arc(f.x + sway, f.y, isFg ? f.radius * 1.25 : f.radius, 0, Math.PI * 2);
-    ctx.fill();
+    const sx = f.x + Math.sin(time * f.swayFreq + f.phase) * f.swayAmp;
+    if (sx < -20 || sx > worldW + 20) continue;
+    const r = isFg ? f.radius * 1.25 : f.radius;
+    ctx.moveTo(sx + r, f.y);
+    ctx.arc(sx, f.y, r, 0, Math.PI * 2);
   }
+  ctx.fill();
   ctx.restore();
 }
 
@@ -805,19 +832,20 @@ function drawGround(
   ctx.fillStyle = dirtGrad;
   ctx.fillRect(-20, groundY, worldW + 40, worldH - groundY + 30);
 
-  // Scrolling ground pebbles
+  // Scrolling ground pebbles (batched into 1 fill call)
   const pebbleSpacing = 85;
   const startP = Math.floor((scrollX - 40) / pebbleSpacing);
   const endP = Math.ceil((scrollX + worldW + 40) / pebbleSpacing);
   ctx.fillStyle = worldId === 'night' ? 'rgba(148, 163, 184, 0.14)' : 'rgba(254, 243, 199, 0.14)';
+  ctx.beginPath();
   for (let i = startP; i <= endP; i++) {
     const px = i * pebbleSpacing - scrollX + ((Math.abs(i) * 37) % 40);
     const py = groundY + 32 + ((Math.abs(i) * 23) % 34);
     const rw = 8 + (Math.abs(i) % 7);
-    ctx.beginPath();
+    ctx.moveTo(px + rw, py);
     ctx.ellipse(px, py, rw, rw * 0.45, 0, 0, Math.PI * 2);
-    ctx.fill();
   }
+  ctx.fill();
 
   // Top surface strip
   let stripBottom = '#16A34A';
@@ -864,26 +892,27 @@ function drawGround(
   ctx.fillStyle = stripRim;
   ctx.fillRect(-20, groundY - 2, worldW + 40, 3);
 
-  // Scrolling surface tufts
+  // Scrolling surface tufts (batched into 1 fill call)
   const tuftStep = 44;
   const startT = Math.floor((scrollX - 30) / tuftStep);
   const endT = Math.ceil((scrollX + worldW + 30) / tuftStep);
   ctx.fillStyle = stripTop;
+  ctx.beginPath();
   for (let i = startT; i <= endT; i++) {
     const gx = i * tuftStep - scrollX;
-    ctx.beginPath();
     ctx.moveTo(gx - 5, groundY);
     ctx.lineTo(gx - 1, groundY - 7 - (Math.abs(i) % 4));
     ctx.lineTo(gx + 3, groundY);
     ctx.lineTo(gx + 7, groundY - 5 - (Math.abs(i * 3) % 4));
     ctx.lineTo(gx + 10, groundY);
-    ctx.fill();
   }
+  ctx.fill();
 
-  // Ground flora (flowers / desert shrubs / night glow blossoms)
+  // Ground flora (flowers / desert shrubs / night glow blossoms, culled offscreen)
   if (worldId !== 'snow') {
     const windBoost = 1 + (weatherWeights.cloudy + weatherWeights.rainy) * 0.9;
     for (const f of flowers) {
+      if (f.x < -25 || f.x > worldW + 25) continue;
       const sway = Math.sin(time * 3 * windBoost + f.swayPhase) * (2.5 * windBoost);
       const fx = f.x;
       const fy = groundY + f.yOffset;
@@ -2307,13 +2336,14 @@ function drawCoin(ctx: CanvasRenderingContext2D, coin: Coin, time: number): void
   ctx.arc(1.5, 0, r, 0, Math.PI * 2);
   ctx.fill();
 
-  const faceGrad = ctx.createLinearGradient(-r, -r, r, r);
-  faceGrad.addColorStop(0, '#FEF08A');
-  faceGrad.addColorStop(0.5, '#FACC15');
-  faceGrad.addColorStop(1, '#F59E0B');
-  ctx.fillStyle = faceGrad;
+  ctx.fillStyle = '#FACC15';
   ctx.beginPath();
   ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#FEF08A';
+  ctx.beginPath();
+  ctx.arc(-1.8, -1.8, r * 0.65, 0, Math.PI * 2);
   ctx.fill();
 
   ctx.strokeStyle = '#D97706';

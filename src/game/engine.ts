@@ -54,6 +54,7 @@ export interface EngineCallbacks {
     powerUpsCollected: number;
     elapsedSeconds: number;
     score: number;
+    distance: number;
   }) => void;
   onRunComplete?: (summary: RunSummary) => void;
 }
@@ -143,6 +144,7 @@ export class RunnerEngine {
 
   private hudSyncCounter: number = 0;
   private liveStatsAccum: number = 0;
+  private needsDraw: boolean = true;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -156,7 +158,7 @@ export class RunnerEngine {
     }
   ) {
     this.canvas = canvas;
-    const context = canvas.getContext('2d');
+    const context = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
     if (!context) {
       throw new Error('Could not initialize 2D canvas context');
     }
@@ -185,6 +187,7 @@ export class RunnerEngine {
     this.bestCoins = profile.bestCoins;
     this.worldId = profile.worldId;
     this.characterId = profile.characterId;
+    this.needsDraw = true;
     this.emitHUD();
   }
 
@@ -311,7 +314,9 @@ export class RunnerEngine {
   public resize(width: number, height: number): void {
     if (width <= 0 || height <= 0) return;
 
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const area = width * height;
+    const maxDpr = area > 900_000 ? 1.5 : 1.75;
+    this.dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     this.canvas.width = Math.round(width * this.dpr);
     this.canvas.height = Math.round(height * this.dpr);
 
@@ -338,11 +343,13 @@ export class RunnerEngine {
     for (const b of this.butterflies) {
       b.y = Math.min(b.y, this.groundY - 40);
     }
+    this.needsDraw = true;
   }
 
   public startLoop(): void {
     if (this.rafId !== null) return;
     this.lastTimestamp = performance.now();
+    this.needsDraw = true;
     this.emitHUD();
 
     const loop = (now: number) => {
@@ -350,8 +357,11 @@ export class RunnerEngine {
       this.lastTimestamp = now;
       const dt = Math.min(0.05, Math.max(0.001, rawDt));
 
-      this.update(dt);
-      this.draw();
+      if (this.status !== 'PAUSED' || this.needsDraw) {
+        this.update(dt);
+        this.draw();
+        this.needsDraw = false;
+      }
       this.rafId = requestAnimationFrame(loop);
     };
 
@@ -462,6 +472,7 @@ export class RunnerEngine {
   public pause(): void {
     if (this.status === 'PLAYING') {
       this.status = 'PAUSED';
+      this.needsDraw = true;
       this.sound.setMusicState({ paused: true });
       this.sound.playTick();
       this.emitHUD();
@@ -472,8 +483,10 @@ export class RunnerEngine {
     if (this.status === 'PLAYING') {
       this.pause();
     } else if (this.status === 'PAUSED') {
+      this.sound.unlock();
       this.status = 'PLAYING';
       this.lastTimestamp = performance.now();
+      this.needsDraw = true;
       this.sound.setMusicState({ paused: false, ducked: false });
       this.sound.playTick();
       this.emitHUD();
@@ -822,6 +835,7 @@ export class RunnerEngine {
       powerUpsCollected: this.powerUpsCollectedCount,
       elapsedSeconds: Math.floor(this.runTimeSeconds),
       score: this.currentScore(),
+      distance: Math.floor(this.distance),
     });
   }
 
@@ -988,7 +1002,7 @@ export class RunnerEngine {
       p.y = this.groundY;
       p.coyoteTimer = COYOTE_TIME;
 
-      if (Math.random() < dt * 7 * speedFactor) {
+      if (this.particles.length < 140 && Math.random() < dt * 7 * speedFactor) {
         this.particles.push({
           x: p.x - 16,
           y: this.groundY - 2,

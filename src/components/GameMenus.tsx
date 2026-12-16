@@ -1,7 +1,33 @@
 import React, { useEffect, useState } from 'react';
-import { ACHIEVEMENTS, CHARACTERS, POWER_UPS, WORLDS, getCharacterDef, getWorldDef } from '../game/catalog';
-import { formatRemainingCountdown, getCharacterUnlockTimestamp } from '../game/storage';
-import { CharacterDef, CharacterId, MenuTab, PowerUpKind, SaveData, WorldId } from '../game/types';
+import {
+  ACHIEVEMENTS,
+  CHARACTERS,
+  MISSION_30_DAYS,
+  POWER_UPS,
+  TOTAL_CALENDAR_DAYS,
+  WORLDS,
+  getCharacterDef,
+  getDayMissionDef,
+  getLevelFromXp,
+  getWorldDef,
+} from '../game/catalog';
+import {
+  formatHourlyCountdown,
+  formatRemainingCountdown,
+  getCharacterUnlockTimestamp,
+  getMissionDayUnlockTimestamp,
+  getNextMissionUnlockRemainingMs,
+  getUnlockedMissionDay,
+} from '../game/storage';
+import {
+  CharacterDef,
+  CharacterId,
+  MenuTab,
+  MissionDifficulty,
+  PowerUpKind,
+  SaveData,
+  WorldId,
+} from '../game/types';
 
 export function CharacterPreview({
   character,
@@ -298,9 +324,31 @@ interface GameMenusProps {
   onBuyOrSelectCharacter: (id: CharacterId) => void;
   onBuyPowerUp: (kind: PowerUpKind) => void;
   onBuyOrSelectWorld: (id: WorldId) => void;
+  onClaimMissionReward: (day: number) => void;
   onUpdatePlayerName: (name: string) => void;
   onResetAllData: () => void;
 }
+
+const DIFFICULTY_STYLES: Record<
+  MissionDifficulty,
+  { label: string; badgeClass: string; dotClass: string }
+> = {
+  easy: {
+    label: 'Easy',
+    badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    dotClass: 'bg-emerald-500',
+  },
+  medium: {
+    label: 'Medium',
+    badgeClass: 'bg-amber-100 text-amber-900 border-amber-200',
+    dotClass: 'bg-amber-500',
+  },
+  hard: {
+    label: 'Hard',
+    badgeClass: 'bg-rose-100 text-rose-800 border-rose-200',
+    dotClass: 'bg-rose-500',
+  },
+};
 
 const TABS: { id: Exclude<MenuTab, 'none'>; label: string }[] = [
   { id: 'shop', label: 'Shop' },
@@ -319,10 +367,19 @@ export const GameMenus: React.FC<GameMenusProps> = ({
   onBuyOrSelectCharacter,
   onBuyPowerUp,
   onBuyOrSelectWorld,
+  onClaimMissionReward,
   onUpdatePlayerName,
   onResetAllData,
 }) => {
   const [shopSection, setShopSection] = useState<'characters' | 'powerups'>('characters');
+  const [missionFilter, setMissionFilter] = useState<'all' | 'unlocked' | 'completed'>('all');
+  const unlockedMissionDay = getUnlockedMissionDay(saveData.firstLaunchTimestamp, nowMs);
+  const [selectedMissionDay, setSelectedMissionDay] = useState<number>(() => {
+    const firstActive = saveData.missionCalendar.find(
+      (m) => m.day <= unlockedMissionDay && !m.completed
+    );
+    return firstActive ? firstActive.day : unlockedMissionDay;
+  });
   const [nameInput, setNameInput] = useState(saveData.playerName);
   const [nameSavedFlash, setNameSavedFlash] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -335,12 +392,35 @@ export const GameMenus: React.FC<GameMenusProps> = ({
     if (activeTab !== 'profile') {
       setConfirmReset(false);
     }
-  }, [activeTab]);
+    if (activeTab === 'missions') {
+      const unclaimedReady = saveData.missionCalendar.find(
+        (m) => m.day <= unlockedMissionDay && m.completed && !m.claimed
+      );
+      const firstActive = saveData.missionCalendar.find(
+        (m) => m.day <= unlockedMissionDay && !m.completed
+      );
+      const fallbackDay = unclaimedReady?.day ?? firstActive?.day ?? unlockedMissionDay;
+      setSelectedMissionDay((prev) => {
+        if (prev > unlockedMissionDay) return fallbackDay;
+        const prevState = saveData.missionCalendar.find((m) => m.day === prev);
+        if (prevState?.claimed && (unclaimedReady || firstActive)) {
+          return fallbackDay;
+        }
+        return prev;
+      });
+    }
+  }, [activeTab, saveData.missionCalendar, unlockedMissionDay]);
 
   if (activeTab === 'none') return null;
 
   const equippedChar = getCharacterDef(saveData.selectedCharacter);
   const equippedWorld = getWorldDef(saveData.selectedWorld);
+  const levelInfo = getLevelFromXp(saveData.xp || 0);
+  const calendarCompletedCount = saveData.missionCalendar.filter((m) => m.completed).length;
+  const nextUnlockRemainingMs = getNextMissionUnlockRemainingMs(
+    saveData.firstLaunchTimestamp,
+    nowMs
+  );
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -394,7 +474,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
               const isActive = activeTab === tab.id;
               const badgeCount =
                 tab.id === 'missions'
-                  ? saveData.dailyMissions.filter((m) => m.completed).length
+                  ? calendarCompletedCount
                   : tab.id === 'achievements'
                   ? saveData.unlockedAchievements.length
                   : null;
@@ -416,7 +496,9 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                         isActive ? 'bg-white/25 text-white' : 'bg-slate-100 text-slate-600'
                       }`}
                     >
-                      {tab.id === 'missions' ? `${badgeCount}/3` : `${badgeCount}/${ACHIEVEMENTS.length}`}
+                      {tab.id === 'missions'
+                        ? `${badgeCount}/${TOTAL_CALENDAR_DAYS}`
+                        : `${badgeCount}/${ACHIEVEMENTS.length}`}
                     </span>
                   )}
                 </button>
@@ -766,71 +848,427 @@ export const GameMenus: React.FC<GameMenusProps> = ({
             </div>
           )}
 
-          {/* DAILY MISSIONS TAB */}
-          {activeTab === 'missions' && (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white p-3.5 border border-slate-200/80">
-                <div>
-                  <h3 className="font-display text-base font-bold text-slate-900">
-                    Daily Missions ({saveData.dailyMissionsDate})
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Missions refresh once per calendar day. Rewards are granted automatically upon completion!
-                  </p>
-                </div>
-                <span className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-1 text-xs font-bold text-emerald-700">
-                  {saveData.dailyMissions.filter((m) => m.completed).length} / 3 Completed
-                </span>
-              </div>
+          {/* 30-DAY DAILY MISSIONS CALENDAR TAB */}
+          {activeTab === 'missions' && (() => {
+            const selectedDef = getDayMissionDef(selectedMissionDay);
+            const selectedState = saveData.missionCalendar.find(
+              (m) => m.day === selectedMissionDay
+            ) || {
+              day: selectedDef.day,
+              id: selectedDef.id,
+              progress: 0,
+              completed: false,
+              claimed: false,
+            };
+            const selectedUnlocked = selectedDef.day <= unlockedMissionDay;
+            const selectedAlreadyClaimed =
+              selectedState.claimed || saveData.claimedMissionDays.includes(selectedDef.day);
+            const selectedClamped = Math.min(selectedDef.target, selectedState.progress);
+            const selectedPct = Math.min(
+              100,
+              Math.round((selectedClamped / selectedDef.target) * 100)
+            );
+            const selectedDiff = DIFFICULTY_STYLES[selectedDef.difficulty];
+            const selectedUnlockAt = getMissionDayUnlockTimestamp(
+              saveData.firstLaunchTimestamp,
+              selectedDef.day
+            );
+            const selectedWaitMs = Math.max(0, selectedUnlockAt - nowMs);
+            const xpPct = Math.min(
+              100,
+              Math.round((levelInfo.currentLevelXp / Math.max(1, levelInfo.nextLevelXp)) * 100)
+            );
 
-              {saveData.dailyMissions.map((mission) => {
-                const clamped = Math.min(mission.target, mission.progress);
-                const pct = Math.min(100, Math.round((clamped / mission.target) * 100));
+            const filteredDays = MISSION_30_DAYS.filter((def) => {
+              const st = saveData.missionCalendar.find((m) => m.day === def.day);
+              if (missionFilter === 'unlocked') return def.day <= unlockedMissionDay;
+              if (missionFilter === 'completed') return Boolean(st?.completed);
+              return true;
+            });
 
-                return (
-                  <div
-                    key={mission.id}
-                    className={`rounded-2xl p-4 border transition-all ${
-                      mission.completed
-                        ? 'bg-emerald-50/75 border-emerald-300'
-                        : 'bg-white border-slate-200 shadow-xs'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <h4 className="font-display text-base font-bold text-slate-900">
-                          {mission.title}
-                        </h4>
-                        <p className="mt-0.5 text-xs font-semibold text-slate-500 tabular-nums">
-                          Progress: {clamped} / {mission.target}
-                        </p>
-                      </div>
+            return (
+              <div className="space-y-4">
+                {/* 30-Day Header Banner with XP Level & Next Unlock Countdown */}
+                <div className="rounded-2xl bg-gradient-to-br from-amber-50 via-orange-50/70 to-sky-50 p-4 border border-amber-200/80 shadow-xs space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h3 className="font-display text-lg font-bold text-slate-900">
+                        30-Day Daily Mission Calendar
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        One new unique mission unlocks every day! Earn coins, XP, and special power-up items.
+                      </p>
+                    </div>
 
-                      {mission.completed ? (
-                        <span className="shrink-0 inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1 text-xs font-bold text-white">
-                          <CheckIcon className="w-3.5 h-3.5" />
-                          Earned +{mission.reward} pts
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded-xl bg-white border border-sky-200 px-2.5 py-1 text-xs font-bold text-sky-900 tabular-nums">
+                        Day {unlockedMissionDay}/{TOTAL_CALENDAR_DAYS} Unlocked
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-xl bg-emerald-500 px-2.5 py-1 text-xs font-bold text-white tabular-nums">
+                        <CheckIcon className="w-3.5 h-3.5" />
+                        {calendarCompletedCount}/{TOTAL_CALENDAR_DAYS} Done
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Explorer XP Progress + Next Mission Countdown */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="rounded-xl bg-white/90 border border-slate-200/80 px-3 py-2">
+                      <div className="flex items-center justify-between text-xs font-bold">
+                        <span className="text-indigo-700">Explorer Level {levelInfo.level}</span>
+                        <span className="text-slate-600 tabular-nums">
+                          {levelInfo.currentLevelXp}/{levelInfo.nextLevelXp} XP
                         </span>
+                      </div>
+                      <div className="mt-1.5 h-2 w-full rounded-full bg-indigo-100 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-indigo-500 transition-all duration-300"
+                          style={{ width: `${xpPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-white/90 border border-amber-200/80 px-3 py-2 flex items-center justify-between gap-2">
+                      {unlockedMissionDay < TOTAL_CALENDAR_DAYS ? (
+                        <>
+                          <span className="text-xs font-semibold text-slate-600">
+                            Next Mission (Day {unlockedMissionDay + 1})
+                          </span>
+                          <span className="font-display text-sm font-bold tabular-nums text-orange-600">
+                            {formatHourlyCountdown(nextUnlockRemainingMs)}
+                          </span>
+                        </>
                       ) : (
-                        <span className="shrink-0 rounded-xl bg-amber-100 px-3 py-1 text-xs font-bold text-amber-900">
-                          Reward: +{mission.reward} pts
+                        <span className="text-xs font-bold text-emerald-700">
+                          All 30 Daily Missions Unlocked!
                         </span>
                       )}
                     </div>
+                  </div>
+                </div>
 
-                    <div className="mt-3 h-2.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                {/* Day 1 to Day 30 Calendar Grid */}
+                <div className="rounded-2xl bg-white p-3.5 sm:p-4 border border-slate-200/80 shadow-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                    <span className="font-display text-sm font-bold text-slate-800">
+                      Mission Calendar (Day 1 – Day 30)
+                    </span>
+                    <div className="flex items-center gap-3 text-[11px] font-semibold text-slate-500">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500" /> Easy
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-amber-500" /> Medium
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-rose-500" /> Hard
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-5 sm:grid-cols-6 gap-2">
+                    {MISSION_30_DAYS.map((def) => {
+                      const state = saveData.missionCalendar.find((m) => m.day === def.day);
+                      const isUnlocked = def.day <= unlockedMissionDay;
+                      const isCompleted = Boolean(state?.completed);
+                      const isClaimed =
+                        Boolean(state?.claimed) || saveData.claimedMissionDays.includes(def.day);
+                      const isSelected = selectedMissionDay === def.day;
+                      const diff = DIFFICULTY_STYLES[def.difficulty];
+
+                      return (
+                        <button
+                          key={def.day}
+                          type="button"
+                          onClick={() => setSelectedMissionDay(def.day)}
+                          className={`relative flex flex-col items-center justify-center rounded-xl p-2 min-h-[56px] border text-center transition-all cursor-pointer ${
+                            isSelected ? 'ring-2 ring-orange-500 ring-offset-1 scale-[1.03]' : ''
+                          } ${
+                            !isUnlocked
+                              ? 'bg-slate-100/90 border-slate-200 text-slate-400'
+                              : isCompleted && !isClaimed
+                              ? 'bg-emerald-50 border-emerald-400 text-emerald-900 shadow-xs'
+                              : isCompleted
+                              ? 'bg-emerald-500 border-emerald-600 text-white shadow-xs'
+                              : 'bg-sky-50/75 hover:bg-sky-100/80 border-sky-200 text-slate-900'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
+                              isCompleted && isClaimed ? 'bg-white/80' : diff.dotClass
+                            }`}
+                          />
+                          <span className="text-[10px] font-bold opacity-85">Day</span>
+                          <span className="font-display text-sm font-bold leading-tight tabular-nums">
+                            {def.day}
+                          </span>
+                          <div className="mt-0.5 h-3.5 flex items-center justify-center">
+                            {!isUnlocked ? (
+                              <LockIcon className="w-3 h-3 text-slate-400" />
+                            ) : isCompleted ? (
+                              <span
+                                className={`inline-flex items-center justify-center w-4 h-4 rounded-full ${
+                                  isClaimed
+                                    ? 'bg-white text-emerald-600'
+                                    : 'bg-emerald-600 text-white'
+                                }`}
+                                title="Mission Completed"
+                              >
+                                <CheckIcon className="w-2.5 h-2.5" />
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-bold text-orange-600 tabular-nums">
+                                {Math.round(
+                                  (Math.min(def.target, state?.progress || 0) / def.target) * 100
+                                )}
+                                %
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Selected Day Spotlight Card */}
+                <div
+                  className={`rounded-2xl p-4 border shadow-xs transition-all ${
+                    !selectedUnlocked
+                      ? 'bg-slate-100 border-slate-200'
+                      : selectedState.completed
+                      ? 'bg-emerald-50/80 border-emerald-300'
+                      : 'bg-white border-orange-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded-lg bg-slate-900 px-2.5 py-0.5 text-xs font-bold text-white">
+                          Day {selectedDef.day}
+                        </span>
+                        <span
+                          className={`rounded-lg border px-2 py-0.5 text-[11px] font-bold ${selectedDiff.badgeClass}`}
+                        >
+                          {selectedDiff.label}
+                        </span>
+                        {selectedState.completed && (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white">
+                            <CheckIcon className="w-3 h-3" />
+                            Completed
+                          </span>
+                        )}
+                      </div>
+
+                      <h4 className="font-display text-lg font-bold text-slate-900">
+                        {selectedDef.title}
+                      </h4>
+                      <p className="text-xs text-slate-600">{selectedDef.description}</p>
+                    </div>
+
+                    <div className="text-right">
+                      {!selectedUnlocked ? (
+                        <span className="inline-flex items-center gap-1 rounded-xl bg-slate-200 px-3 py-1.5 text-xs font-bold text-slate-600">
+                          <LockIcon className="w-3.5 h-3.5" />
+                          Locked
+                        </span>
+                      ) : selectedState.completed && !selectedAlreadyClaimed ? (
+                        <button
+                          type="button"
+                          onClick={() => onClaimMissionReward(selectedDef.day)}
+                          className="min-h-[40px] rounded-xl bg-emerald-500 hover:bg-emerald-600 active:scale-[0.98] px-4 py-1.5 text-xs sm:text-sm font-bold text-white shadow-sm cursor-pointer transition-all"
+                        >
+                          Claim Rewards
+                        </button>
+                      ) : selectedAlreadyClaimed ? (
+                        <span className="inline-flex items-center gap-1 rounded-xl bg-emerald-100 border border-emerald-300 px-3 py-1.5 text-xs font-bold text-emerald-800">
+                          <CheckIcon className="w-3.5 h-3.5 text-emerald-600" />
+                          Reward Claimed
+                        </span>
+                      ) : (
+                        <span className="rounded-xl bg-amber-100 px-3 py-1 text-xs font-bold text-amber-900 tabular-nums">
+                          {selectedClamped} / {selectedDef.target}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Progress bar */}
+                  <div className="mt-3">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+                      <span>
+                        {selectedUnlocked
+                          ? `Progress: ${selectedClamped} / ${selectedDef.target}`
+                          : `Unlocks in ${formatRemainingCountdown(selectedWaitMs)}`}
+                      </span>
+                      <span className="tabular-nums">{selectedUnlocked ? `${selectedPct}%` : 'Locked'}</span>
+                    </div>
+                    <div className="h-2.5 w-full rounded-full bg-slate-200 overflow-hidden">
                       <div
                         className={`h-full rounded-full transition-all duration-300 ${
-                          mission.completed ? 'bg-emerald-500' : 'bg-orange-500'
+                          !selectedUnlocked
+                            ? 'bg-slate-300'
+                            : selectedState.completed
+                            ? 'bg-emerald-500'
+                            : 'bg-orange-500'
                         }`}
-                        style={{ width: `${pct}%` }}
+                        style={{ width: `${selectedUnlocked ? selectedPct : 0}%` }}
                       />
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+
+                  {/* Reward Chips (Coins, XP, Special Items) */}
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-xl bg-amber-100/90 border border-amber-200 px-2.5 py-1 text-xs font-bold text-amber-900">
+                      <CoinBadgeIcon className="w-3.5 h-3.5" />+{selectedDef.rewardCoins} Coins
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-xl bg-indigo-100/90 border border-indigo-200 px-2.5 py-1 text-xs font-bold text-indigo-900">
+                      +{selectedDef.rewardXp} XP
+                    </span>
+                    {selectedDef.rewardItem && (
+                      <span className="inline-flex items-center gap-1.5 rounded-xl bg-sky-100/90 border border-sky-200 px-2.5 py-1 text-xs font-bold text-sky-900">
+                        <PowerUpIcon kind={selectedDef.rewardItem.kind} className="w-3.5 h-3.5" />
+                        {selectedDef.rewardItem.label}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* All 30 Missions Filterable List */}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-display text-sm font-bold text-slate-800">
+                      All Daily Missions ({filteredDays.length})
+                    </h4>
+                    <div className="inline-flex rounded-xl bg-slate-200/75 p-1 text-xs font-bold">
+                      {(['all', 'unlocked', 'completed'] as const).map((filterKey) => (
+                        <button
+                          key={filterKey}
+                          type="button"
+                          onClick={() => setMissionFilter(filterKey)}
+                          className={`px-3 py-1 rounded-lg capitalize transition-all cursor-pointer ${
+                            missionFilter === filterKey
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {filterKey === 'all' ? 'All 30' : filterKey}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {filteredDays.length === 0 ? (
+                    <div className="rounded-2xl bg-white p-6 border border-slate-200 text-center text-xs font-semibold text-slate-500">
+                      Complete any unlocked mission while running to see it listed here!
+                    </div>
+                  ) : (
+                    filteredDays.map((def) => {
+                      const st = saveData.missionCalendar.find((m) => m.day === def.day);
+                      const isUnlocked = def.day <= unlockedMissionDay;
+                      const isCompleted = Boolean(st?.completed);
+                      const isClaimed =
+                        Boolean(st?.claimed) || saveData.claimedMissionDays.includes(def.day);
+                      const clamped = Math.min(def.target, st?.progress || 0);
+                      const pct = Math.min(100, Math.round((clamped / def.target) * 100));
+                      const diff = DIFFICULTY_STYLES[def.difficulty];
+
+                      return (
+                        <div
+                          key={def.id}
+                          onClick={() => setSelectedMissionDay(def.day)}
+                          className={`rounded-2xl p-3.5 border transition-all cursor-pointer ${
+                            !isUnlocked
+                              ? 'bg-slate-100/80 border-slate-200 opacity-75'
+                              : isCompleted
+                              ? 'bg-emerald-50/75 border-emerald-300'
+                              : 'bg-white border-slate-200 shadow-xs hover:border-orange-300'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`flex items-center justify-center w-8 h-8 rounded-xl text-xs font-extrabold shrink-0 ${
+                                  isCompleted
+                                    ? 'bg-emerald-500 text-white'
+                                    : isUnlocked
+                                    ? 'bg-orange-100 text-orange-800'
+                                    : 'bg-slate-200 text-slate-500'
+                                }`}
+                              >
+                                {isCompleted ? (
+                                  <CheckIcon className="w-4 h-4" />
+                                ) : isUnlocked ? (
+                                  def.day
+                                ) : (
+                                  <LockIcon className="w-3.5 h-3.5" />
+                                )}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-display text-sm font-bold text-slate-900">
+                                    Day {def.day}: {def.title}
+                                  </span>
+                                  <span
+                                    className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${diff.badgeClass}`}
+                                  >
+                                    {diff.label}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-600 truncate">
+                                  {def.description} · +{def.rewardCoins} Coins · +{def.rewardXp} XP
+                                  {def.rewardItem ? ` · ${def.rewardItem.label}` : ''}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="shrink-0">
+                              {!isUnlocked ? (
+                                <span className="text-[11px] font-bold text-slate-500">
+                                  Day {def.day} Locked
+                                </span>
+                              ) : isCompleted && !isClaimed ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onClaimMissionReward(def.day);
+                                  }}
+                                  className="min-h-[34px] rounded-xl bg-emerald-500 hover:bg-emerald-600 px-3 py-1 text-xs font-bold text-white cursor-pointer"
+                                >
+                                  Claim
+                                </button>
+                              ) : isClaimed ? (
+                                <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
+                                  <CheckIcon className="w-3.5 h-3.5 text-emerald-600" />
+                                  Claimed
+                                </span>
+                              ) : (
+                                <span className="text-xs font-bold text-slate-700 tabular-nums">
+                                  {clamped}/{def.target}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {isUnlocked && (
+                            <div className="mt-2 h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-300 ${
+                                  isCompleted ? 'bg-emerald-500' : 'bg-orange-500'
+                                }`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* ACHIEVEMENTS TAB */}
           {activeTab === 'achievements' && (
@@ -922,7 +1360,8 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                     </button>
                   </form>
                   <p className="mt-2 text-xs text-slate-600">
-                    Runner: <span className="font-bold text-slate-900">{equippedChar.name}</span> · World:{' '}
+                    Level <span className="font-bold text-indigo-700">{levelInfo.level}</span> ({(saveData.xp || 0).toLocaleString()} XP) · Runner:{' '}
+                    <span className="font-bold text-slate-900">{equippedChar.name}</span> · World:{' '}
                     <span className="font-bold text-slate-900">{equippedWorld.name}</span>
                   </p>
                 </div>

@@ -7,7 +7,10 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CharacterPreview, GameMenus, PowerUpIcon } from './components/GameMenus';
 import {
   ACHIEVEMENTS,
+  MISSION_30_DAYS,
+  TOTAL_CALENDAR_DAYS,
   getCharacterDef,
+  getDayMissionDef,
   getPowerUpDef,
   getWorldDef,
 } from './game/catalog';
@@ -15,6 +18,8 @@ import { RunnerEngine } from './game/engine';
 import { SoundEngine } from './game/sound';
 import {
   applyTimeBasedUnlocks,
+  claimDayMissionReward,
+  getUnlockedMissionDay,
   loadSaveData,
   persistSaveData,
   refreshDailyMissionsIfNeeded,
@@ -285,11 +290,16 @@ export default function App() {
   saveRef.current = saveData;
   const notifiedTimeCharsRef = useRef<Set<string>>(new Set());
 
+  const prevUnlockedMissionDayRef = useRef<number>(
+    getUnlockedMissionDay(saveData.firstLaunchTimestamp)
+  );
+
   const runPrevStatsRef = useRef({
     coins: 0,
     obstaclesAvoided: 0,
     doubleJumps: 0,
     powerUpsCollected: 0,
+    distance: 0,
   });
 
   const pushToast = useCallback((title: string, subtitle?: string) => {
@@ -344,11 +354,25 @@ export default function App() {
     const initialNow = Date.now();
     setNowMs(initialNow);
     evaluateTimeUnlocks(initialNow);
+    prevUnlockedMissionDayRef.current = getUnlockedMissionDay(
+      saveRef.current.firstLaunchTimestamp,
+      initialNow
+    );
 
     const ticker = window.setInterval(() => {
       const now = Date.now();
       setNowMs(now);
       evaluateTimeUnlocks(now);
+      const nextDay = getUnlockedMissionDay(saveRef.current.firstLaunchTimestamp, now);
+      if (nextDay > prevUnlockedMissionDayRef.current) {
+        prevUnlockedMissionDayRef.current = nextDay;
+        const unlockedDef = getDayMissionDef(nextDay);
+        soundRef.current?.playAchievement();
+        pushToast(
+          `Day ${nextDay} Mission Unlocked!`,
+          unlockedDef.title
+        );
+      }
     }, 1000);
 
     const onFocusSync = () => {
@@ -377,6 +401,7 @@ export default function App() {
       powerUpsCollected: number;
       elapsedSeconds: number;
       score: number;
+      distance: number;
     }) => void
   >(() => {});
 
@@ -386,19 +411,24 @@ export default function App() {
     const dObs = Math.max(0, stats.obstaclesAvoided - prevRun.obstaclesAvoided);
     const dDj = Math.max(0, stats.doubleJumps - prevRun.doubleJumps);
     const dPow = Math.max(0, stats.powerUpsCollected - prevRun.powerUpsCollected);
+    const dDist = Math.max(0, stats.distance - prevRun.distance);
 
     runPrevStatsRef.current = {
       coins: stats.coins,
       obstaclesAvoided: stats.obstaclesAvoided,
       doubleJumps: stats.doubleJumps,
       powerUpsCollected: stats.powerUpsCollected,
+      distance: stats.distance,
     };
 
     const newlyCompletedMissions: { title: string; reward: number }[] = [];
+    const newlyCompletedCalendar: { day: number; title: string; coins: number; xp: number }[] = [];
     const newlyUnlockedAchIds: string[] = [];
+    const now = Date.now();
 
     commitSave((prev) => {
       const synced = refreshDailyMissionsIfNeeded(prev);
+      const unlockedDay = getUnlockedMissionDay(synced.firstLaunchTimestamp, now);
       let bonusPoints = 0;
       let missionsDoneInc = 0;
 
@@ -406,11 +436,13 @@ export default function App() {
         if (m.completed) return m;
         let nextProgress = m.progress;
         if (m.metric === 'coins') nextProgress += dCoins;
+        else if (m.metric === 'run_coins') nextProgress = Math.max(nextProgress, stats.coins);
         else if (m.metric === 'avoid_obstacles') nextProgress += dObs;
         else if (m.metric === 'double_jumps') nextProgress += dDj;
         else if (m.metric === 'collect_powerups') nextProgress += dPow;
         else if (m.metric === 'survive_seconds') nextProgress = Math.max(nextProgress, stats.elapsedSeconds);
         else if (m.metric === 'run_score') nextProgress = Math.max(nextProgress, stats.score);
+        else if (m.metric === 'distance') nextProgress += dDist;
 
         if (nextProgress >= m.target) {
           bonusPoints += m.reward;
@@ -421,6 +453,32 @@ export default function App() {
         return { ...m, progress: nextProgress };
       });
 
+      const nextCalendar = synced.missionCalendar.map((entry) => {
+        if (entry.day > unlockedDay || entry.completed) return entry;
+        const def = getDayMissionDef(entry.day);
+        let nextProgress = entry.progress;
+        if (def.metric === 'coins') nextProgress += dCoins;
+        else if (def.metric === 'run_coins') nextProgress = Math.max(nextProgress, stats.coins);
+        else if (def.metric === 'avoid_obstacles') nextProgress += dObs;
+        else if (def.metric === 'double_jumps') nextProgress += dDj;
+        else if (def.metric === 'collect_powerups') nextProgress += dPow;
+        else if (def.metric === 'survive_seconds') nextProgress = Math.max(nextProgress, stats.elapsedSeconds);
+        else if (def.metric === 'run_score') nextProgress = Math.max(nextProgress, stats.score);
+        else if (def.metric === 'distance') nextProgress += dDist;
+
+        if (nextProgress >= def.target) {
+          missionsDoneInc += 1;
+          newlyCompletedCalendar.push({
+            day: def.day,
+            title: def.title,
+            coins: def.rewardCoins,
+            xp: def.rewardXp,
+          });
+          return { ...entry, progress: def.target, completed: true };
+        }
+        return { ...entry, progress: nextProgress };
+      });
+
       const draft: SaveData = {
         ...synced,
         totalObstaclesAvoided: synced.totalObstaclesAvoided + dObs,
@@ -429,6 +487,7 @@ export default function App() {
         pointsBalance: synced.pointsBalance + bonusPoints,
         lifetimePoints: synced.lifetimePoints + bonusPoints,
         dailyMissions: nextMissions,
+        missionCalendar: nextCalendar,
       };
 
       const { nextSave, unlockedIds } = unlockAchievementsForSave(draft);
@@ -436,11 +495,21 @@ export default function App() {
       return nextSave;
     });
 
-    if (newlyCompletedMissions.length > 0 || newlyUnlockedAchIds.length > 0) {
+    if (
+      newlyCompletedMissions.length > 0 ||
+      newlyCompletedCalendar.length > 0 ||
+      newlyUnlockedAchIds.length > 0
+    ) {
       soundRef.current?.playAchievement();
     }
+    for (const m of newlyCompletedCalendar) {
+      pushToast(
+        `Day ${m.day} Mission Complete!`,
+        `${m.title} — Open Missions to claim +${m.coins} coins & +${m.xp} XP!`
+      );
+    }
     for (const m of newlyCompletedMissions) {
-      pushToast(`Mission Complete: ${m.title}`, `+${m.reward} pts added`);
+      pushToast(`Daily Bonus: ${m.title}`, `+${m.reward} pts added`);
     }
     for (const id of newlyUnlockedAchIds) {
       const ach = ACHIEVEMENTS.find((a) => a.id === id);
@@ -457,9 +526,12 @@ export default function App() {
 
     const newlyUnlockedWorlds: WorldId[] = [];
     const newlyUnlockedAchIds: string[] = [];
+    const newlyCompletedCalendar: { day: number; title: string; coins: number; xp: number }[] = [];
+    const now = Date.now();
 
     commitSave((prev) => {
       const synced = refreshDailyMissionsIfNeeded(prev);
+      const unlockedDay = getUnlockedMissionDay(synced.firstLaunchTimestamp, now);
       const nextTotalCoins = synced.totalCoins + summary.coins;
       const nextHighScore = Math.max(synced.highScore, summary.score);
       const nextBestCoins = Math.max(synced.bestCoins, summary.coins);
@@ -482,6 +554,25 @@ export default function App() {
         newlyUnlockedWorlds.push('night');
       }
 
+      let missionsDoneInc = 0;
+      const nextCalendar = synced.missionCalendar.map((entry) => {
+        if (entry.day > unlockedDay || entry.completed) return entry;
+        const def = getDayMissionDef(entry.day);
+        if (def.metric !== 'games_played') return entry;
+        const nextProgress = entry.progress + 1;
+        if (nextProgress >= def.target) {
+          missionsDoneInc += 1;
+          newlyCompletedCalendar.push({
+            day: def.day,
+            title: def.title,
+            coins: def.rewardCoins,
+            xp: def.rewardXp,
+          });
+          return { ...entry, progress: def.target, completed: true };
+        }
+        return { ...entry, progress: nextProgress };
+      });
+
       const draft: SaveData = {
         ...synced,
         gamesPlayed: synced.gamesPlayed + 1,
@@ -490,8 +581,10 @@ export default function App() {
         bestCoins: nextBestCoins,
         pointsBalance: synced.pointsBalance + summary.pointsEarned,
         lifetimePoints: synced.lifetimePoints + summary.pointsEarned,
+        completedMissionsTotal: synced.completedMissionsTotal + missionsDoneInc,
         visitedWorlds: visited,
         unlockedWorlds,
+        missionCalendar: nextCalendar,
       };
 
       const { nextSave, unlockedIds } = unlockAchievementsForSave(draft);
@@ -499,8 +592,18 @@ export default function App() {
       return nextSave;
     });
 
-    if (newlyUnlockedWorlds.length > 0 || newlyUnlockedAchIds.length > 0) {
+    if (
+      newlyUnlockedWorlds.length > 0 ||
+      newlyUnlockedAchIds.length > 0 ||
+      newlyCompletedCalendar.length > 0
+    ) {
       soundRef.current?.playAchievement();
+    }
+    for (const m of newlyCompletedCalendar) {
+      pushToast(
+        `Day ${m.day} Mission Complete!`,
+        `${m.title} — Open Missions to claim +${m.coins} coins & +${m.xp} XP!`
+      );
     }
     for (const wId of newlyUnlockedWorlds) {
       const wDef = getWorldDef(wId);
@@ -616,12 +719,16 @@ export default function App() {
 
     const updateSize = () => {
       const rect = container.getBoundingClientRect();
-      engine.resize(rect.width, rect.height);
+      const w = rect.width || window.innerWidth;
+      const h = rect.height || window.innerHeight;
+      engine.resize(w, h);
     };
 
     updateSize();
-    const observer = new ResizeObserver(updateSize);
-    observer.observe(container);
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateSize) : null;
+    observer?.observe(container);
+    window.addEventListener('resize', updateSize);
 
     engine.startLoop();
 
@@ -639,7 +746,8 @@ export default function App() {
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
-      observer.disconnect();
+      window.removeEventListener('resize', updateSize);
+      observer?.disconnect();
       engine.stopLoop();
       sound.dispose();
       engineRef.current = null;
@@ -749,6 +857,7 @@ export default function App() {
       obstaclesAvoided: 0,
       doubleJumps: 0,
       powerUpsCollected: 0,
+      distance: 0,
     };
 
     // Mark current world visited & check Visit All Worlds achievement
@@ -847,22 +956,23 @@ export default function App() {
     (kind: PowerUpKind) => {
       const engine = engineRef.current;
       if (!engine || engine.getStatus() !== 'PLAYING') return;
-      if ((saveData.powerUpInventory[kind] || 0) <= 0) return;
+      const currentCount = saveRef.current.powerUpInventory[kind] || 0;
+      if (currentCount <= 0) return;
 
-      commitSave((prev) => {
-        const currentCount = prev.powerUpInventory[kind] || 0;
-        if (currentCount <= 0) return prev;
-        return {
-          ...prev,
-          powerUpInventory: {
-            ...prev.powerUpInventory,
-            [kind]: currentCount - 1,
-          },
-        };
-      });
+      const nextSave: SaveData = {
+        ...saveRef.current,
+        powerUpInventory: {
+          ...saveRef.current.powerUpInventory,
+          [kind]: currentCount - 1,
+        },
+      };
+      saveRef.current = nextSave;
+      persistSaveData(nextSave);
+      setSaveData(nextSave);
+
       engine.activatePowerUp(kind, false);
     },
-    [commitSave, saveData.powerUpInventory]
+    []
   );
 
   const handleBuyOrSelectWorld = useCallback(
@@ -922,10 +1032,32 @@ export default function App() {
     [commitSave]
   );
 
+  const handleClaimMissionReward = useCallback(
+    (day: number) => {
+      soundRef.current?.unlock();
+      const { nextSave, claimedMission } = claimDayMissionReward(saveRef.current, day, Date.now());
+      if (!claimedMission) return;
+
+      saveRef.current = nextSave;
+      persistSaveData(nextSave);
+      setSaveData(nextSave);
+
+      soundRef.current?.playPurchase();
+      const parts = [
+        `+${claimedMission.rewardCoins} Coins`,
+        `+${claimedMission.rewardXp} XP`,
+        claimedMission.rewardItem ? claimedMission.rewardItem.label : '',
+      ].filter(Boolean);
+      pushToast(`Day ${claimedMission.day} Reward Claimed!`, parts.join(' · '));
+    },
+    [pushToast]
+  );
+
   const handleResetAllData = useCallback(() => {
     const fresh = resetAllSaveData();
     saveRef.current = fresh;
     notifiedTimeCharsRef.current.clear();
+    prevUnlockedMissionDayRef.current = getUnlockedMissionDay(fresh.firstLaunchTimestamp);
     setSaveData(fresh);
     setLastRunSummary(null);
     soundRef.current?.playTick();
@@ -949,6 +1081,16 @@ export default function App() {
           e.preventDefault();
           setMenuTab('none');
         }
+        return;
+      }
+
+      if (e.code === 'Escape' && menuTab !== 'none') {
+        e.preventDefault();
+        setMenuTab('none');
+        return;
+      }
+
+      if (menuTab !== 'none' || (isPortraitMobile && !dismissedPortrait)) {
         return;
       }
 
@@ -1012,7 +1154,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [handleStart, handleToggleMute, handleToggleMusic, menuTab, requestLandscapeFullscreen]);
+  }, [dismissedPortrait, handleStart, handleToggleMute, handleToggleMusic, isPortraitMobile, menuTab, requestLandscapeFullscreen]);
 
   // Stage pointer handler (tap anywhere on the screen to jump/double-jump)
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1044,6 +1186,21 @@ export default function App() {
   const activePowerUpList = ALL_POWERUPS.filter((k) => hud.activePowerUps[k] > 0);
   const ownedInventoryList = ALL_POWERUPS.filter((k) => (saveData.powerUpInventory[k] || 0) > 0);
 
+  const unlockedMissionDay = getUnlockedMissionDay(saveData.firstLaunchTimestamp, nowMs);
+  const calendarCompletedCount = saveData.missionCalendar.filter((m) => m.completed).length;
+  const unclaimedReadyCount = saveData.missionCalendar.filter(
+    (m) => m.day <= unlockedMissionDay && m.completed && !m.claimed
+  ).length;
+  const activeTrackMissionState =
+    saveData.missionCalendar.find(
+      (m) => m.day <= unlockedMissionDay && !m.completed
+    ) ||
+    saveData.missionCalendar.find((m) => m.day === unlockedMissionDay) ||
+    saveData.missionCalendar[0];
+  const activeTrackMissionDef = activeTrackMissionState
+    ? getDayMissionDef(activeTrackMissionState.day)
+    : MISSION_30_DAYS[0];
+
   return (
     <div
       ref={containerRef}
@@ -1051,7 +1208,7 @@ export default function App() {
       onPointerUp={handleStagePointerUp}
       onPointerCancel={handleStagePointerUp}
       onContextMenu={(e) => e.preventDefault()}
-      className="fixed inset-0 w-screen h-[100dvh] overflow-hidden game-surface bg-sky-400"
+      className="fixed inset-0 w-full h-full h-[100dvh] overflow-hidden game-surface bg-sky-400"
     >
       {/* Full-Bleed HiDPI Game Canvas */}
       <canvas ref={canvasRef} className="block w-full h-full touch-none" />
@@ -1106,15 +1263,34 @@ export default function App() {
               </div>
             </div>
 
-            <div className="hidden lg:block h-7 w-px bg-slate-200" aria-hidden="true" />
+            <div className="hidden sm:block h-6 sm:h-7 w-px bg-slate-200" aria-hidden="true" />
 
-            <div className="hidden lg:flex items-center gap-1.5 text-xs font-semibold text-slate-700 whitespace-nowrap">
+            <div className="hidden sm:flex items-center gap-1.5 text-xs font-semibold text-slate-700 whitespace-nowrap">
               <WeatherIcon weather={hud.weather} className="w-4 h-4 shrink-0" />
               <span>{WEATHER_META[hud.weather].label}</span>
-              <span className="text-slate-300">·</span>
-              <span>{equippedWorld.name}</span>
+              <span className="hidden lg:inline text-slate-300">·</span>
+              <span className="hidden lg:inline">{equippedWorld.name}</span>
             </div>
           </div>
+
+          {/* Live Active Mission Progress Tracker During Gameplay */}
+          {hud.status === 'PLAYING' && activeTrackMissionState && (
+            <div className="inline-flex items-center gap-2 self-start rounded-xl bg-white/88 backdrop-blur-md px-2.5 py-1 shadow-xs border border-white/80 text-[11px] font-bold text-slate-800">
+              <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-amber-900">
+                Day {activeTrackMissionDef.day}
+              </span>
+              <span className="max-w-[140px] sm:max-w-none truncate">{activeTrackMissionDef.title}</span>
+              {activeTrackMissionState.completed ? (
+                <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-0.5 text-emerald-700">
+                  ✓ {activeTrackMissionState.claimed ? 'Done' : 'Claim!'}
+                </span>
+              ) : (
+                <span className="tabular-nums text-orange-600">
+                  {activeTrackMissionState.progress}/{activeTrackMissionDef.target}
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Active Power-Up Duration Badges */}
           {hud.status === 'PLAYING' && activePowerUpList.length > 0 && (
@@ -1283,7 +1459,7 @@ export default function App() {
                 Best: {saveData.highScore.toLocaleString()}
               </span>
               <span className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-1 text-emerald-800 tabular-nums">
-                Missions: {saveData.dailyMissions.filter((m) => m.completed).length}/3
+                Missions: {calendarCompletedCount}/{TOTAL_CALENDAR_DAYS} (Day {unlockedMissionDay})
               </span>
             </div>
 
@@ -1314,9 +1490,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setMenuTab('missions')}
-                className="min-h-[42px] rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2 py-1.5 text-xs font-bold text-amber-900 transition-all cursor-pointer"
+                className="relative min-h-[42px] rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2 py-1.5 text-xs font-bold text-amber-900 transition-all cursor-pointer"
               >
                 Missions
+                {unclaimedReadyCount > 0 && (
+                  <span className="ml-1 inline-flex items-center justify-center rounded-md bg-emerald-500 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
+                    {unclaimedReadyCount}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1473,7 +1654,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Hub Menus Modal (Shop, Worlds, Daily Missions, Achievements, Profile) */}
+      {/* Hub Menus Modal (Shop, Worlds, 30-Day Missions Calendar, Achievements, Profile) */}
       <GameMenus
         activeTab={menuTab}
         saveData={saveData}
@@ -1483,6 +1664,7 @@ export default function App() {
         onBuyOrSelectCharacter={handleBuyOrSelectCharacter}
         onBuyPowerUp={handleBuyPowerUp}
         onBuyOrSelectWorld={handleBuyOrSelectWorld}
+        onClaimMissionReward={handleClaimMissionReward}
         onUpdatePlayerName={handleUpdatePlayerName}
         onResetAllData={handleResetAllData}
       />

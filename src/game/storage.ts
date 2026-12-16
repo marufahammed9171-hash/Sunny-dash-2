@@ -1,8 +1,17 @@
-import { CHARACTERS, MISSION_POOL, WORLDS } from './catalog';
+import {
+  CHARACTERS,
+  MISSION_30_DAYS,
+  MISSION_POOL,
+  TOTAL_CALENDAR_DAYS,
+  WORLDS,
+  getDayMissionDef,
+} from './catalog';
 import {
   CharacterDef,
   CharacterId,
   DailyMissionState,
+  DayMissionDef,
+  DayMissionState,
   PowerUpKind,
   SaveData,
   WorldId,
@@ -53,6 +62,16 @@ function readLegacyNumber(key: string): number {
   }
 }
 
+export function createDefaultMissionCalendar(): DayMissionState[] {
+  return MISSION_30_DAYS.map((m) => ({
+    day: m.day,
+    id: m.id,
+    progress: 0,
+    completed: false,
+    claimed: false,
+  }));
+}
+
 export function createDefaultSaveData(): SaveData {
   const today = getLocalDateKey();
   const legacyHigh = readLegacyNumber(LEGACY_HIGH_SCORE_KEY);
@@ -64,6 +83,7 @@ export function createDefaultSaveData(): SaveData {
     playerName: 'Explorer',
     pointsBalance: 0,
     lifetimePoints: 0,
+    xp: 0,
     highScore: legacyHigh,
     bestCoins: legacyCoins,
     totalCoins: legacyCoins,
@@ -85,12 +105,60 @@ export function createDefaultSaveData(): SaveData {
     unlockedAchievements: [],
     dailyMissionsDate: today,
     dailyMissions: generateDailyMissions(today),
+    missionCalendar: createDefaultMissionCalendar(),
+    claimedMissionDays: [],
   };
 }
 
 function safeNonNegativeInt(val: unknown, fallback = 0): number {
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return fallback;
   return Math.floor(val);
+}
+
+function normalizeMissionCalendar(
+  rawCalendar: unknown,
+  rawClaimedDays: unknown
+): { missionCalendar: DayMissionState[]; claimedMissionDays: number[] } {
+  const claimedSet = new Set<number>();
+  if (Array.isArray(rawClaimedDays)) {
+    for (const d of rawClaimedDays) {
+      if (typeof d === 'number' && Number.isInteger(d) && d >= 1 && d <= TOTAL_CALENDAR_DAYS) {
+        claimedSet.add(d);
+      }
+    }
+  }
+
+  const byDay = new Map<number, Partial<DayMissionState>>();
+  if (Array.isArray(rawCalendar)) {
+    for (const entry of rawCalendar) {
+      if (entry && typeof entry === 'object' && typeof (entry as DayMissionState).day === 'number') {
+        byDay.set((entry as DayMissionState).day, entry as Partial<DayMissionState>);
+      }
+    }
+  }
+
+  const missionCalendar: DayMissionState[] = MISSION_30_DAYS.map((def) => {
+    const existing = byDay.get(def.day);
+    const rawProg = safeNonNegativeInt(existing?.progress, 0);
+    const progress = Math.min(def.target, rawProg);
+    const completed = Boolean(existing?.completed) || progress >= def.target;
+    const isClaimed = Boolean(existing?.claimed) || claimedSet.has(def.day);
+    if (isClaimed) {
+      claimedSet.add(def.day);
+    }
+    return {
+      day: def.day,
+      id: def.id,
+      progress: completed ? def.target : progress,
+      completed,
+      claimed: isClaimed && completed,
+    };
+  });
+
+  return {
+    missionCalendar,
+    claimedMissionDays: Array.from(claimedSet).sort((a, b) => a - b),
+  };
 }
 
 export function loadSaveData(): SaveData {
@@ -153,7 +221,6 @@ export function loadSaveData(): SaveData {
     let dailyMissionsDate = typeof parsed.dailyMissionsDate === 'string' ? parsed.dailyMissionsDate : today;
     let dailyMissions = Array.isArray(parsed.dailyMissions) ? parsed.dailyMissions : [];
 
-    // Reliable date-based daily reset: only regenerate if date changed or missions array invalid
     const validMissions =
       dailyMissionsDate === today &&
       dailyMissions.length === 3 &&
@@ -189,12 +256,18 @@ export function loadSaveData(): SaveData {
       ? Math.min(parsed.firstLaunchTimestamp as number, Date.now())
       : Date.now();
 
+    const { missionCalendar, claimedMissionDays } = normalizeMissionCalendar(
+      parsed.missionCalendar,
+      parsed.claimedMissionDays
+    );
+
     const save: SaveData = {
       version: 2,
       firstLaunchTimestamp,
       playerName,
       pointsBalance: safeNonNegativeInt(parsed.pointsBalance, defaults.pointsBalance),
       lifetimePoints: safeNonNegativeInt(parsed.lifetimePoints, defaults.lifetimePoints),
+      xp: safeNonNegativeInt(parsed.xp, 0),
       highScore: Math.max(defaults.highScore, safeNonNegativeInt(parsed.highScore, 0)),
       bestCoins: Math.max(defaults.bestCoins, safeNonNegativeInt(parsed.bestCoins, 0)),
       totalCoins: safeNonNegativeInt(parsed.totalCoins, defaults.totalCoins),
@@ -211,10 +284,12 @@ export function loadSaveData(): SaveData {
       unlockedAchievements,
       dailyMissionsDate,
       dailyMissions,
+      missionCalendar,
+      claimedMissionDays,
     };
 
     // Anchor firstLaunchTimestamp immediately for migrated saves so countdown never restarts on reload
-    if (!hasValidLaunchTs) {
+    if (!hasValidLaunchTs || !Array.isArray(parsed.missionCalendar)) {
       persistSaveData(save);
     }
 
@@ -269,6 +344,73 @@ export function getCharacterUnlockTimestamp(
   return firstLaunchTimestamp + unlockAfterDays * MS_PER_DAY;
 }
 
+export function getUnlockedMissionDay(
+  firstLaunchTimestamp: number,
+  nowMs = Date.now()
+): number {
+  const elapsedDays = Math.max(0, Math.floor((nowMs - firstLaunchTimestamp) / MS_PER_DAY));
+  return Math.min(TOTAL_CALENDAR_DAYS, elapsedDays + 1);
+}
+
+export function getMissionDayUnlockTimestamp(
+  firstLaunchTimestamp: number,
+  day: number
+): number {
+  return firstLaunchTimestamp + Math.max(0, day - 1) * MS_PER_DAY;
+}
+
+export function getNextMissionUnlockRemainingMs(
+  firstLaunchTimestamp: number,
+  nowMs = Date.now()
+): number {
+  const unlockedDay = getUnlockedMissionDay(firstLaunchTimestamp, nowMs);
+  if (unlockedDay >= TOTAL_CALENDAR_DAYS) return 0;
+  const nextUnlockAt = getMissionDayUnlockTimestamp(firstLaunchTimestamp, unlockedDay + 1);
+  return Math.max(0, nextUnlockAt - nowMs);
+}
+
+export function claimDayMissionReward(
+  save: SaveData,
+  day: number,
+  nowMs = Date.now()
+): { nextSave: SaveData; claimedMission: DayMissionDef | null } {
+  const unlockedDay = getUnlockedMissionDay(save.firstLaunchTimestamp, nowMs);
+  if (day < 1 || day > unlockedDay) {
+    return { nextSave: save, claimedMission: null };
+  }
+  if (save.claimedMissionDays.includes(day)) {
+    return { nextSave: save, claimedMission: null };
+  }
+
+  const targetState = save.missionCalendar.find((m) => m.day === day);
+  if (!targetState || !targetState.completed || targetState.claimed) {
+    return { nextSave: save, claimedMission: null };
+  }
+
+  const def = getDayMissionDef(day);
+  const nextInventory = { ...save.powerUpInventory };
+  if (def.rewardItem) {
+    nextInventory[def.rewardItem.kind] =
+      (nextInventory[def.rewardItem.kind] || 0) + def.rewardItem.qty;
+  }
+
+  const nextCalendar = save.missionCalendar.map((m) =>
+    m.day === day ? { ...m, claimed: true } : m
+  );
+
+  const nextSave: SaveData = {
+    ...save,
+    pointsBalance: save.pointsBalance + def.rewardCoins,
+    lifetimePoints: save.lifetimePoints + def.rewardCoins,
+    xp: (save.xp || 0) + def.rewardXp,
+    powerUpInventory: nextInventory,
+    missionCalendar: nextCalendar,
+    claimedMissionDays: [...save.claimedMissionDays, day].sort((a, b) => a - b),
+  };
+
+  return { nextSave, claimedMission: def };
+}
+
 export function formatRemainingCountdown(msRemaining: number): string {
   const totalSeconds = Math.max(0, Math.floor(msRemaining / 1000));
   const days = Math.floor(totalSeconds / 86400);
@@ -276,6 +418,14 @@ export function formatRemainingCountdown(msRemaining: number): string {
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
   return `${days}d ${String(hours).padStart(2, '0')}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`;
+}
+
+export function formatHourlyCountdown(msRemaining: number): string {
+  const totalSeconds = Math.max(0, Math.floor(msRemaining / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(hours).padStart(2, '0')}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`;
 }
 
 export function applyTimeBasedUnlocks(

@@ -77,11 +77,43 @@ export interface PowerUpDef {
 
 export type MissionMetric =
   | 'coins'
+  | 'run_coins'
   | 'survive_seconds'
   | 'avoid_obstacles'
   | 'double_jumps'
   | 'collect_powerups'
-  | 'run_score';
+  | 'run_score'
+  | 'distance'
+  | 'games_played';
+
+export type MissionDifficulty = 'easy' | 'medium' | 'hard';
+
+export interface MissionItemReward {
+  kind: PowerUpKind;
+  qty: number;
+  label: string;
+}
+
+export interface DayMissionDef {
+  day: number;
+  id: string;
+  title: string;
+  description: string;
+  difficulty: MissionDifficulty;
+  metric: MissionMetric;
+  target: number;
+  rewardCoins: number;
+  rewardXp: number;
+  rewardItem?: MissionItemReward;
+}
+
+export interface DayMissionState {
+  day: number;
+  id: string;
+  progress: number;
+  completed: boolean;
+  claimed: boolean;
+}
 
 export interface DailyMissionState {
   id: string;
@@ -106,6 +138,7 @@ export interface SaveData {
   playerName: string;
   pointsBalance: number;
   lifetimePoints: number;
+  xp: number;
   highScore: number;
   bestCoins: number;
   totalCoins: number;
@@ -122,6 +155,8 @@ export interface SaveData {
   unlockedAchievements: string[];
   dailyMissionsDate: string;
   dailyMissions: DailyMissionState[];
+  missionCalendar: DayMissionState[];
+  claimedMissionDays: number[];
 }
 
 export interface PlayerState {
