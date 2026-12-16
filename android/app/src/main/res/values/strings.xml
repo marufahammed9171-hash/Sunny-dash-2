@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sunny Dash</string>
+    <string name="tap_to_jump_hint">Tap anywhere on the screen to jump &amp; double jump</string>
+    <string name="press_back_exit">Press Back again to exit Sunny Dash</string>
+    <string name="play_adventure">Start Run</string>
+    <string name="play_again">Run Again</string>
+    <string name="resume_run">Resume Run</string>
+    <string name="back_to_title">Main Menu</string>
+    <string name="shop_title">Character Shop</string>
+    <string name="worlds_title">Adventure Worlds</string>
+    <string name="missions_title">Daily Missions</string>
+    <string name="achievements_title">Achievements</string>
+    <string name="profile_title">Player Profile</string>
+</resources>

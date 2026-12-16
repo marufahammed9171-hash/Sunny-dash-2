@@ -1,0 +1,2 @@
+-keepclassmembers class com.sunnydash.game.model.** { *; }
+-keepclassmembers class com.sunnydash.game.data.** { *; }
